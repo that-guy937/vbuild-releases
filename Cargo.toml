@@ -1,0 +1,33 @@
+[package]
+name = "vbuild"
+version = "0.1.0"
+edition = "2024"
+description = "A voxel editor with MagicaVoxel (.vox) and Teardown support"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+egui_glow = "0.38"
+glam = "0.34.3"
+miniz_oxide = "0.8"
+png = "0.18"
+raw-window-handle = "0.6"
+rfd = "0.18.0"
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "win-system-proxy"] }
+
+[dev-dependencies]
+# Independent .vox parser, used by the tests to check the files VBuild writes.
+dot_vox = "5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Voxel loops are very slow without optimisation, so optimise a little in dev builds too.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

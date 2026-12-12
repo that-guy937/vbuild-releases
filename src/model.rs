@@ -135,6 +135,11 @@ impl Grid {
         chunk_dims_for(self.size)
     }
 
+    /// Changes whenever anything in the grid changes.
+    pub fn version(&self) -> u64 {
+        self.stamps.iter().copied().max().unwrap_or(0)
+    }
+
     /// Changes whenever the chunk's contents (or its border) change.
     pub fn chunk_stamp(&self, index: usize) -> u64 {
         self.stamps[index]

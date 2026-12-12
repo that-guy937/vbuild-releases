@@ -41,6 +41,7 @@ pub struct Settings {
 
     pub show_grid: bool,
     pub show_bounds: bool,
+    pub show_other_bounds: bool,
     pub show_others: bool,
     pub start_flat: bool,
     pub grid_opacity: f32,
@@ -65,6 +66,10 @@ pub struct Settings {
 
     /// Check for a newer version at startup.
     pub auto_update: bool,
+    /// The last version of VBuild found among the releases. Not a setting the user
+    /// picks; it is kept here so that being offline does not mark a release as a
+    /// development build.
+    pub released: String,
 }
 
 impl Default for Settings {
@@ -84,6 +89,7 @@ impl Default for Settings {
             objects_width: 250.0,
             show_grid: true,
             show_bounds: true,
+            show_other_bounds: true,
             show_others: true,
             start_flat: false,
             grid_opacity: 1.0,
@@ -104,6 +110,7 @@ impl Default for Settings {
             author: String::new(),
             maximized: false,
             auto_update: true,
+            released: String::new(),
         }
     }
 }
@@ -180,6 +187,7 @@ impl Settings {
             objects_width,
             show_grid,
             show_bounds,
+            show_other_bounds,
             show_others,
             start_flat,
             grid_opacity,
@@ -200,6 +208,7 @@ impl Settings {
             author,
             maximized,
             auto_update,
+            released,
         } = self;
         let mut fields: Vec<(&'static str, &mut dyn Field)> = vec![
             ("ribbon.style", &mut look.style),
@@ -223,6 +232,7 @@ impl Settings {
             ("properties.scale", &mut properties.scale),
             ("view.grid", show_grid),
             ("view.bounds", show_bounds),
+            ("view.other_bounds", show_other_bounds),
             ("view.others", show_others),
             ("view.start_flat", start_flat),
             ("view.grid_opacity", grid_opacity),
@@ -245,6 +255,7 @@ impl Settings {
             ("files.author", author),
             ("window.maximized", maximized),
             ("update.automatic", auto_update),
+            ("update.released", released),
         ];
         for (key, _, colour) in look.theme.colours_mut() {
             fields.push((key, colour));

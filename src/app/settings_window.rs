@@ -155,7 +155,8 @@ impl VBuildApp {
         let s = &mut self.settings;
         heading(ui, "Show");
         ui.checkbox(&mut s.show_grid, "Floor grid");
-        ui.checkbox(&mut s.show_bounds, "Object bounds");
+        ui.checkbox(&mut s.show_bounds, "Bounding box of the selected object");
+        ui.checkbox(&mut s.show_other_bounds, "Bounding boxes of the other objects");
         ui.checkbox(&mut s.show_others, "Objects other than the selected one");
         ui.checkbox(&mut s.start_flat, "Start in flat (orthographic) view");
         heading(ui, "Drawing");
@@ -244,7 +245,9 @@ impl VBuildApp {
             ui.weak(format!("Saved in {}", path.display()));
         }
         if ui.button("Restore every default").clicked() {
-            self.settings = Settings::default();
+            // What GitHub said is not a preference, so it stays.
+            let released = std::mem::take(&mut self.settings.released);
+            self.settings = Settings { released, ..Settings::default() };
         }
     }
 }

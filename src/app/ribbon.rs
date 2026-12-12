@@ -9,6 +9,7 @@ use eframe::egui::{
 };
 use glam::IVec3;
 use vbuild::fill::{self, Pattern, Scope};
+use vbuild::ops::Plane;
 use vbuild::teardown::{self, HOLE_INDEX, Material};
 
 use super::camera::View;
@@ -427,21 +428,194 @@ impl VBuildApp {
                 (Tool::Erase, Icon::Erase, "Erase", "Remove voxels (E)"),
                 (Tool::Paint, Icon::Paint, "Paint", "Recolour voxels (P)"),
                 (Tool::Fill, Icon::Fill, "Fill", "Recolour areas: solid, random or noise (G)"),
-                (Tool::Pick, Icon::Pick, "Pick", "Take the colour of a voxel (I, or hold Alt)"),
-                (Tool::Select, Icon::Select, "Select", "Click an object to work on it (V)"),
-                (Tool::Move, Icon::Move, "Move", "Drag objects; hold Shift to move up and down (M)"),
+                (Tool::Pick, Icon::Pick, "Pick", "Take the colour of a voxel (I, or Ctrl + click with any tool)"),
+                (Tool::SelectVoxels, Icon::SelectVoxels, "Select\nVoxels", "Drag a box around voxels; wheel adds depth (S)"),
+                (Tool::MoveVoxels, Icon::MoveVoxels, "Move\nVoxels", "Drag the selected voxels; hold Shift to move up and down (T)"),
             ] {
                 if large(ui, icon, label, self.tool == tool, true, tip) {
                     self.set_tool(tool);
                 }
             }
         });
-        if self.tool == Tool::Fill {
-            self.fill_groups(ui);
-        } else {
-            self.shape_groups(ui);
+        group(ui, "Modify", |ui| {
+            for (tool, icon, label, tip) in [
+                (Tool::Mirror, Icon::Mirror, "Mirror", "Reflect voxels across a plane, with a preview (X)"),
+                (Tool::Repeat, Icon::Repeat, "Repeat", "Place copies of voxels in a row, with a preview (R)"),
+            ] {
+                if large(ui, icon, label, self.tool == tool, true, tip) {
+                    self.set_tool(tool);
+                }
+            }
+        });
+        match self.tool {
+            Tool::Mirror => return self.mirror_tool_groups(ui),
+            Tool::Repeat => return self.repeat_groups(ui),
+            Tool::Fill => self.fill_groups(ui),
+            Tool::SelectVoxels | Tool::MoveVoxels => self.selection_groups(ui),
+            _ => self.shape_groups(ui),
         }
         self.mirror_and_colour_groups(ui);
+    }
+
+    /// What the Mirror and Repeat tools will work on.
+    fn scope_label(&self) -> String {
+        match self.modify_region() {
+            Some((lo, hi)) => {
+                let d = hi - lo + IVec3::ONE;
+                format!("Selection\n{} x {} x {}", d.x, d.y, d.z)
+            }
+            None => "Whole\nobject".into(),
+        }
+    }
+
+    fn apply_group(&mut self, ui: &mut Ui, clear: &str) {
+        let scope = self.scope_label();
+        group(ui, "Apply", |ui| {
+            let ready = self.can_apply();
+            if large(ui, Icon::Check, "Apply", false, ready, "Make the previewed change (Enter)") {
+                self.commands.push(Command::ApplyModify);
+            }
+            column(ui, |ui| {
+                ui.label(scope);
+                if self.modify_region().is_some() && small(ui, None, clear, false, true, "Clear the selection (Esc)") {
+                    self.commands.push(Command::Deselect);
+                }
+            });
+        });
+    }
+
+    fn mirror_tool_groups(&mut self, ui: &mut Ui) {
+        group(ui, "Plane", |ui| {
+            column(ui, |ui| {
+                for (axis, label) in ["Across X", "Across Y", "Across Z"].iter().enumerate() {
+                    let tip = "Which way the mirror faces. Clicking a face in the view also sets it.";
+                    if small(ui, None, label, self.modify.plane.axis == axis, true, tip) {
+                        self.place_plane(axis);
+                        self.reset_modify();
+                    }
+                }
+            });
+        });
+        let Some((lo, hi)) = self.modify_source() else { return };
+        group(ui, "Where it mirrors", |ui| {
+            let axis = self.modify.plane.axis;
+            column(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Position");
+                    let mut at = self.modify.plane.twice as f32 * 0.5;
+                    let drag = egui::DragValue::new(&mut at)
+                        .range(-256.0..=512.0)
+                        .speed(0.1)
+                        .fixed_decimals(1);
+                    let tip = "Whole numbers lie between voxels, halves run through a layer";
+                    if ui.add(drag).on_hover_text(tip).changed() {
+                        self.modify.plane.twice = (at * 2.0).round() as i32;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if small(ui, None, "-", false, true, "Half a voxel down") {
+                        self.modify.plane.twice -= 1;
+                    }
+                    if small(ui, None, "+", false, true, "Half a voxel up") {
+                        self.modify.plane.twice += 1;
+                    }
+                    if small(ui, None, "Middle", false, true, "Through the middle of the voxels") {
+                        self.modify.plane.twice = lo[axis] + hi[axis] + 1;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if small(ui, None, "Low edge", false, true, "Mirror outwards from the low side") {
+                        self.modify.plane = Plane { axis, twice: 2 * lo[axis], from_high: true };
+                    }
+                    if small(ui, None, "High edge", false, true, "Mirror outwards from the high side") {
+                        self.modify.plane = Plane { axis, twice: 2 * (hi[axis] + 1), from_high: false };
+                    }
+                });
+            });
+        });
+        group(ui, "Direction", |ui| {
+            let Plane { axis, from_high, .. } = self.modify.plane;
+            let name = ["X", "Y", "Z"][axis];
+            let label = if from_high {
+                format!("+{name} to -{name}")
+            } else {
+                format!("-{name} to +{name}")
+            };
+            if large(ui, Icon::Flip, &label, false, true, "Copy the other side instead") {
+                self.modify.plane.from_high = !from_high;
+            }
+            column(ui, |ui| {
+                let tip = "Remove what was on the other side, so both sides match";
+                if small(ui, None, "Replace", self.modify.replace, true, tip) {
+                    self.modify.replace = true;
+                }
+                if small(ui, None, "Add to it", !self.modify.replace, true, "Keep what is already there") {
+                    self.modify.replace = false;
+                }
+            });
+        });
+        self.apply_group(ui, "Use whole object");
+    }
+
+    fn repeat_groups(&mut self, ui: &mut Ui) {
+        group(ui, "Direction", |ui| {
+            for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
+                column(ui, |ui| {
+                    for (forward, sign) in [(true, "+"), (false, "-")] {
+                        let on = self.modify.axis == axis && self.modify.forward == forward;
+                        let tip = "Which way the copies go. Clicking a face in the view also sets it.";
+                        if small(ui, None, &format!("{sign} {name}"), on, true, tip) {
+                            self.modify.axis = axis;
+                            self.modify.forward = forward;
+                        }
+                    }
+                });
+            }
+        });
+        group(ui, "Copies", |ui| {
+            column(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Count");
+                    ui.add(egui::DragValue::new(&mut self.modify.count).range(1..=255).speed(0.1));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Gap");
+                    ui.add(egui::DragValue::new(&mut self.modify.gap).range(-255..=255).speed(0.1))
+                        .on_hover_text("Empty cells between copies; negative makes them overlap");
+                });
+            });
+        });
+        self.apply_group(ui, "Use whole object");
+    }
+
+    fn selection_groups(&mut self, ui: &mut Ui) {
+        let selection = self.voxel_selection.filter(|s| s.object == self.selected);
+        group(ui, "Selection", |ui| {
+            column(ui, |ui| {
+                if small(ui, Some(Icon::SelectVoxels), "Select all", false, true, "Select the whole object (Ctrl+A)") {
+                    self.commands.push(Command::SelectAllVoxels);
+                }
+                let has = selection.is_some();
+                if small(ui, None, "Deselect", false, has, "Clear the selection (Esc)") {
+                    self.commands.push(Command::Deselect);
+                }
+                if small(ui, Some(Icon::Delete), "Delete voxels", false, has, "Remove the selected voxels (Del)") {
+                    self.commands.push(Command::DeleteVoxels);
+                }
+            });
+            ui.label(match selection {
+                Some(s) => {
+                    let d = s.hi - s.lo + IVec3::ONE;
+                    format!("{} x {} x {}", d.x, d.y, d.z)
+                }
+                None => "Nothing\nselected".into(),
+            });
+        });
+        group(ui, "Walls", |ui| {
+            ui.label("Hold Alt to work\non the walls of\nthe object's box");
+        });
     }
 
     fn shape_groups(&mut self, ui: &mut Ui) {
@@ -584,7 +758,7 @@ impl VBuildApp {
     }
 
     fn mirror_and_colour_groups(&mut self, ui: &mut Ui) {
-        group(ui, "Mirror", |ui| {
+        group(ui, "Symmetry", |ui| {
             column(ui, |ui| {
                 for (axis, label) in ["Mirror X", "Mirror Y", "Mirror Z"].iter().enumerate() {
                     let tip = "Repeat every edit on the other side of the object";
@@ -627,6 +801,16 @@ impl VBuildApp {
                 self.commands.push(Command::Delete);
             }
             self.command(ui, Command::Merge, Icon::Merge, "Merge\nvisible", "Combine all visible objects into one");
+        });
+        group(ui, "Select and move", |ui| {
+            for (tool, icon, label, tip) in [
+                (Tool::Select, Icon::Select, "Select", "Click an object to work on it (V)"),
+                (Tool::Move, Icon::Move, "Move", "Drag objects; hold Shift to move up and down (M)"),
+            ] {
+                if large(ui, icon, label, self.tool == tool, true, tip) {
+                    self.set_tool(tool);
+                }
+            }
         });
         group(ui, "Rotate 90°", |ui| {
             column(ui, |ui| {
@@ -702,6 +886,10 @@ impl VBuildApp {
             }
             if large(ui, Icon::Bounds, "Object\nbounds", self.settings.show_bounds, true, "Outline of the editable volume") {
                 self.settings.show_bounds = !self.settings.show_bounds;
+            }
+            let tip = "Outlines of the objects besides the selected one";
+            if large(ui, Icon::Bounds, "Other\nbounds", self.settings.show_other_bounds, true, tip) {
+                self.settings.show_other_bounds = !self.settings.show_other_bounds;
             }
             if large(ui, Icon::Eye, "Other\nobjects", self.settings.show_others, true, "Show objects besides the selected one") {
                 self.settings.show_others = !self.settings.show_others;

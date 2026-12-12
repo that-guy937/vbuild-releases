@@ -1,9 +1,11 @@
 //! Application state and the commands behind the user interface.
 
+mod appicon;
 mod camera;
 mod dialogs;
 mod icons;
 mod menu;
+mod modify;
 mod panels;
 mod recent;
 mod renderer;
@@ -44,8 +46,26 @@ pub enum Tool {
     Paint,
     Fill,
     Pick,
+    /// Click an object to work on it.
     Select,
+    /// Drag a whole object.
     Move,
+    /// Box-select voxels of the current object.
+    SelectVoxels,
+    /// Drag the selected voxels.
+    MoveVoxels,
+    /// Reflect voxels across a plane.
+    Mirror,
+    /// Place copies of voxels in a row.
+    Repeat,
+}
+
+/// A box of cells in one object, chosen with Select Voxels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VoxelSelection {
+    pub object: u64,
+    pub lo: IVec3,
+    pub hi: IVec3,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -92,6 +112,11 @@ pub enum Command {
     ToggleHidden,
     Isolate,
     ShowAll,
+    SelectAllVoxels,
+    Deselect,
+    DeleteVoxels,
+    /// Carry out what the Mirror or Repeat tool is previewing.
+    ApplyModify,
     SetView(View),
     Frame,
     TeardownPalette,
@@ -149,9 +174,12 @@ pub struct VBuildApp {
     color: u8,
     tool: Tool,
     shape: Shape,
+    voxel_selection: Option<VoxelSelection>,
     brush_size: i32,
     brush_round: bool,
     mirror: [bool; 3],
+    /// Settings of the Mirror and Repeat tools.
+    modify: modify::Modify,
     fill_pattern: Pattern,
     fill_scope: Scope,
     /// Palette indices that random and noise fills choose from.
@@ -231,9 +259,11 @@ impl VBuildApp {
             color: settings.start_colour,
             tool: Tool::Attach,
             shape: Shape::Brush,
+            voxel_selection: None,
             brush_size: settings.start_brush_size,
             brush_round: settings.start_brush_round,
             mirror: [false; 3],
+            modify: modify::Modify::default(),
             fill_pattern: Pattern::Solid,
             fill_scope: Scope::SameColor,
             // The first row of wood shades.
@@ -308,6 +338,14 @@ impl VBuildApp {
         if self.project.object(self.selected).is_none() {
             self.selected = self.project.objects.first().map_or(0, |o| o.id);
         }
+        // Voxels can be selected only while they are still inside their object.
+        if let Some(s) = self.voxel_selection {
+            let size = self.project.object(s.object).map(|o| o.grid.size());
+            self.voxel_selection = size.and_then(|size| {
+                let (lo, hi) = (s.lo.max(IVec3::ZERO), s.hi.min(size - IVec3::ONE));
+                lo.cmple(hi).all().then_some(VoxelSelection { lo, hi, ..s })
+            });
+        }
     }
 
     /// Runs an edit as one undo step. `change` returns false if it did nothing.
@@ -335,6 +373,8 @@ impl VBuildApp {
 
     fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {
         self.stroke = None;
+        self.voxel_selection = None;
+        self.modify = modify::Modify::default();
         self.edit_snapshot = None;
         self.project = project;
         self.history = History::default();
@@ -741,6 +781,28 @@ impl VBuildApp {
                 }
                 true
             }),
+            Command::SelectAllVoxels => {
+                if let Some(object) = self.project.object(selected) {
+                    let hi = object.grid.size() - IVec3::ONE;
+                    self.voxel_selection = Some(VoxelSelection { object: selected, lo: IVec3::ZERO, hi });
+                    let keeps = matches!(self.tool, Tool::SelectVoxels | Tool::MoveVoxels)
+                        || modify::is_modify(self.tool);
+                    if !keeps {
+                        self.set_tool(Tool::SelectVoxels);
+                    }
+                }
+            }
+            Command::Deselect => self.voxel_selection = None,
+            Command::DeleteVoxels => {
+                if let Some(s) = self.voxel_selection.filter(|s| s.object == selected) {
+                    self.edit(|p| {
+                        p.object_mut(selected).is_some_and(|o| {
+                            ops::apply(&mut o.grid, ops::box_cells(s.lo, s.hi), ops::Mode::Erase, 0, [false; 3])
+                        })
+                    });
+                }
+            }
+            Command::ApplyModify => self.apply_modify(),
             Command::SetView(view) => self.camera.set_view(view),
             Command::Frame => {
                 if let Some((lo, hi)) = self.bounds_of(Some(selected)) {
@@ -800,6 +862,9 @@ impl VBuildApp {
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        if tool != self.tool {
+            self.reset_modify();
+        }
         self.tool = tool;
     }
 
@@ -810,6 +875,10 @@ impl VBuildApp {
         let command = Modifiers::COMMAND;
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let typing = ctx.text_edit_focused() || self.menu_open;
+        let has_selection = self.voxel_selection.is_some();
+        // Tools for which a selection, not the object, is what Delete removes.
+        let voxel_tool = matches!(self.tool, Tool::SelectVoxels | Tool::MoveVoxels)
+            || modify::is_modify(self.tool);
         let mut queued = Vec::new();
         let mut tool = None;
         ctx.input_mut(|i| {
@@ -845,9 +914,19 @@ impl VBuildApp {
             if on(command, Key::D) {
                 queued.push(Command::Duplicate);
             }
+            if on(command, Key::A) {
+                queued.push(Command::SelectAllVoxels);
+            }
             let none = Modifiers::NONE;
+            if has_selection && on(none, Key::Escape) {
+                queued.push(Command::Deselect);
+            }
+            if modify::is_modify(self.tool) && on(none, Key::Enter) {
+                queued.push(Command::ApplyModify);
+            }
+            let delete = if voxel_tool && has_selection { Command::DeleteVoxels } else { Command::Delete };
             for (key, command) in [
-                (Key::Delete, Command::Delete),
+                (Key::Delete, delete),
                 (Key::F, Command::Frame),
                 (Key::H, Command::ToggleHidden),
                 (Key::ArrowLeft, Command::Nudge(IVec3::NEG_X)),
@@ -869,6 +948,10 @@ impl VBuildApp {
                 (Key::I, Tool::Pick),
                 (Key::V, Tool::Select),
                 (Key::M, Tool::Move),
+                (Key::S, Tool::SelectVoxels),
+                (Key::T, Tool::MoveVoxels),
+                (Key::X, Tool::Mirror),
+                (Key::R, Tool::Repeat),
             ] {
                 if on(none, key) {
                     tool = Some(t);
@@ -1002,27 +1085,8 @@ pub fn start_maximized() -> bool {
     Settings::load().maximized
 }
 
-/// A small isometric cube.
+/// The icon of the window, which is also the one on the taskbar.
 pub fn window_icon() -> egui::IconData {
-    const N: u32 = 64;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let px = (x as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            let py = (y as f32 + 0.5) / N as f32 * 2.0 - 1.0;
-            // Hexagon outline of a cube seen from the corner.
-            let inside = px.abs() <= 0.86 && py.abs() + px.abs() * 0.5 <= 0.98;
-            let color = if !inside {
-                [0, 0, 0, 0]
-            } else if py < -0.49 + (0.86 - px.abs()) * 0.57 && py < 0.0 {
-                [120, 195, 255, 255]
-            } else if px < 0.0 {
-                [60, 135, 220, 255]
-            } else {
-                [35, 90, 165, 255]
-            };
-            rgba.extend_from_slice(&color);
-        }
-    }
-    egui::IconData { rgba, width: N, height: N }
+    const SIZE: u32 = 256;
+    egui::IconData { rgba: appicon::app_icon(SIZE), width: SIZE, height: SIZE }
 }

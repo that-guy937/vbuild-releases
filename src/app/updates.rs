@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui;
-use vbuild::update::{self, Update};
+use vbuild::update::{self, Releases, Update};
 use vbuild::version::Version;
 
 use super::{Dialog, Pending, VBuildApp};
 
 enum Reply {
-    Checked(Result<Option<Update>, String>),
+    Checked(Result<Releases, String>),
     Downloaded(Result<PathBuf, String>),
 }
 
@@ -22,6 +22,8 @@ pub struct Updater {
     pub status: String,
     /// Whether the user asked for the check under way, and so wants to hear back.
     asked: bool,
+    /// Whether this version is among the releases, once GitHub has said.
+    published: Option<bool>,
 }
 
 impl Updater {
@@ -31,6 +33,7 @@ impl Updater {
             task: None,
             status: String::new(),
             asked: false,
+            published: None,
         }
     }
 
@@ -82,6 +85,18 @@ pub fn run_installer(path: &Path) -> std::io::Result<()> {
 }
 
 impl VBuildApp {
+    /// Whether to mark this copy as a development build: its version is not among
+    /// the releases. Without an answer from GitHub, what it said last time counts.
+    pub(super) fn is_devbuild(&self) -> bool {
+        match self.updater.published {
+            Some(published) => !published,
+            // Say nothing while the question is still out.
+            None => {
+                !self.updater.busy() && self.settings.released != self.updater.version.to_string()
+            }
+        }
+    }
+
     /// Acts on whatever the background thread has finished.
     pub(super) fn poll_updates(&mut self, ctx: &egui::Context) {
         // Wait for a quiet moment, so nothing is interrupted.
@@ -100,12 +115,24 @@ impl VBuildApp {
         };
         self.updater.task = None;
         match reply {
-            Reply::Checked(Ok(Some(update))) => {
-                self.updater.status = format!("VBuild {} is available.", update.version);
-                self.dialog = Some(Dialog::Update(update));
-            }
-            Reply::Checked(Ok(None)) => {
-                self.updater.status = "No newer version has been published.".into();
+            Reply::Checked(Ok(releases)) => {
+                self.updater.published = Some(releases.published);
+                // Remembered for starts without a connection.
+                let version = self.updater.version.to_string();
+                if releases.published {
+                    self.settings.released = version;
+                } else if self.settings.released == version {
+                    self.settings.released.clear();
+                }
+                match releases.newer {
+                    Some(update) => {
+                        self.updater.status = format!("VBuild {} is available.", update.version);
+                        self.dialog = Some(Dialog::Update(update));
+                    }
+                    None => {
+                        self.updater.status = "No newer version has been published.".into();
+                    }
+                }
             }
             // Being offline at startup is not worth a message.
             Reply::Checked(Err(e)) => {

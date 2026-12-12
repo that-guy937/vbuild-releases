@@ -42,13 +42,21 @@ fn agent(https_only: bool) -> Agent {
         .into()
 }
 
-/// The newest validly named installer in GitHub's list of releases that is newer
-/// than `current`.
-fn newest(json: &str, current: Version) -> Result<Option<Update>, String> {
+/// What the repository's releases say about one version.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Releases {
+    /// That version has an installer among them.
+    pub published: bool,
+    /// The newest installer later than that version.
+    pub newer: Option<Update>,
+}
+
+/// Reads GitHub's list of releases, taking only validly named installers.
+fn survey(json: &str, current: Version) -> Result<Releases, String> {
     let releases: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("GitHub's reply made no sense: {e}"))?;
     let releases = releases.as_array().ok_or("GitHub's reply was not a list of releases")?;
-    Ok(releases
+    let installers: Vec<Update> = releases
         .iter()
         .filter(|release| release["draft"] != true)
         .filter_map(|release| release["assets"].as_array())
@@ -62,12 +70,19 @@ fn newest(json: &str, current: Version) -> Result<Option<Update>, String> {
                 size: asset["size"].as_u64().unwrap_or(0),
             })
         })
-        .filter(|update| update.version > current && update.size > 0)
-        .max_by_key(|update| update.version))
+        .filter(|update| update.size > 0)
+        .collect();
+    Ok(Releases {
+        published: installers.iter().any(|update| update.version == current),
+        newer: installers
+            .into_iter()
+            .filter(|update| update.version > current)
+            .max_by_key(|update| update.version),
+    })
 }
 
-/// Asks GitHub whether there is a version newer than `current`.
-pub fn check(current: Version) -> Result<Option<Update>, String> {
+/// Asks GitHub whether `current` has been released, and for anything newer.
+pub fn check(current: Version) -> Result<Releases, String> {
     let json = agent(true)
         .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
@@ -77,7 +92,7 @@ pub fn check(current: Version) -> Result<Option<Update>, String> {
         .call()
         .and_then(|mut response| response.body_mut().read_to_string())
         .map_err(|e| e.to_string())?;
-    newest(&json, current)
+    survey(&json, current)
 }
 
 /// Downloads the installer into `dir` and returns where it is.
@@ -139,12 +154,26 @@ mod tests {
             release(false, &[asset("VBuild_1-2-0_x.msi"), asset("VBuild_1-1-0_a.msi")]),
             release(true, &[asset("VBuild_1-8-0_a.msi"), elsewhere.to_owned()]),
         );
-        let found = newest(&json, current).unwrap().unwrap();
+        let found = survey(&json, current).unwrap().newer.unwrap();
         assert_eq!(found.version.to_string(), "1.1.0rα");
 
-        assert_eq!(newest(&json, found.version).unwrap(), None);
-        assert_eq!(newest("[]", current).unwrap(), None);
-        assert!(newest(r#"{"message":"Not Found"}"#, current).is_err());
+        assert_eq!(survey(&json, found.version).unwrap().newer, None);
+        assert_eq!(survey("[]", current).unwrap().newer, None);
+        assert!(survey(r#"{"message":"Not Found"}"#, current).is_err());
+    }
+
+    #[test]
+    fn knows_whether_a_version_has_been_released() {
+        let json = format!(
+            "[{},{}]",
+            release(false, &[asset("VBuild_1-0-0_a.msi"), asset("VBuild_1-0-0_b.msi")]),
+            release(true, &[asset("VBuild_1-0-0_g.msi")]),
+        );
+        let published = |v| survey(&json, Version::parse(v).unwrap()).unwrap().published;
+        assert!(published("1.0.0rα") && published("1.0.0rβ"));
+        // A draft has not been released yet, and nor has anything unlisted.
+        assert!(!published("1.0.0rγ"));
+        assert!(!published("1.0.1rα"));
     }
 
     /// Answers one request on this computer with `body`.

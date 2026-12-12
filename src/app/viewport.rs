@@ -12,8 +12,9 @@ use vbuild::model::{Grid, Placement, Project};
 use vbuild::ops::{self, Mode};
 use vbuild::raycast::{self, Hit};
 
+use super::modify::is_modify;
 use super::renderer::{DrawObject, Lines, Scene};
-use super::{Shape, Tool, VBuildApp, theme};
+use super::{Shape, Tool, VBuildApp, VoxelSelection, theme};
 
 /// A mouse drag that is editing the document.
 pub struct Stroke {
@@ -39,6 +40,10 @@ pub struct Stroke {
     plane_normal: Vec3,
     vertical_only: bool,
     applied: IVec3,
+    /// Started with Alt: the tool works on the walls of the object's box.
+    walls: bool,
+    /// The box of cells being moved, for Move Voxels.
+    region: (IVec3, IVec3),
 }
 
 /// Which cell a tool would act on, and the face normal that was hit.
@@ -52,6 +57,25 @@ fn mode_of(tool: Tool) -> Mode {
     }
 }
 
+/// Tools that drag something to a new place, rather than editing cells.
+fn moves(tool: Tool) -> bool {
+    matches!(tool, Tool::Move | Tool::MoveVoxels)
+}
+
+/// Tools that can be aimed at the walls of the object with Alt.
+fn uses_walls(tool: Tool) -> bool {
+    matches!(
+        tool,
+        Tool::Attach
+            | Tool::Erase
+            | Tool::Paint
+            | Tool::Fill
+            | Tool::SelectVoxels
+            | Tool::Mirror
+            | Tool::Repeat
+    )
+}
+
 fn axis_of(normal: IVec3) -> usize {
     if normal.x != 0 {
         0
@@ -63,7 +87,17 @@ fn axis_of(normal: IVec3) -> usize {
 }
 
 /// Picks the cell the current tool would affect.
-fn pick_target(grid: &Grid, tool: Tool, origin: Vec3, dir: Vec3) -> Option<(Target, Hit)> {
+fn pick_target(
+    grid: &Grid,
+    tool: Tool,
+    origin: Vec3,
+    dir: Vec3,
+    walls: bool,
+) -> Option<(Target, Hit)> {
+    if walls {
+        // The cell touching the wall the ray leaves through, whatever the tool.
+        return raycast::walls(grid, origin, dir).map(|hit| ((hit.adjacent(), hit.normal), hit));
+    }
     match raycast::voxels(grid, origin, dir) {
         Some(hit) => {
             // Starting inside a voxel gives no face to build against.
@@ -92,7 +126,7 @@ fn brush_centre(cell: IVec3, normal: IVec3, size: i32, tool: Tool) -> IVec3 {
 }
 
 /// Edges of the box covering cells `a` to `b` of a grid, in world space.
-fn box_lines(place: &Placement, a: IVec3, b: IVec3, grow: f32, out: &mut Vec<[f32; 3]>) {
+pub(super) fn box_lines(place: &Placement, a: IVec3, b: IVec3, grow: f32, out: &mut Vec<[f32; 3]>) {
     let lo = a.min(b).as_vec3() - Vec3::splat(grow);
     let hi = (a.max(b) + IVec3::ONE).as_vec3() + Vec3::splat(grow);
     let corner = |i: usize| {
@@ -146,7 +180,7 @@ impl VBuildApp {
     }
 
     /// Applies the Fill tool to the voxel under the pointer.
-    fn fill_at(&mut self, pos: Pos2, rect: Rect) {
+    fn fill_at(&mut self, pos: Pos2, rect: Rect, walls: bool) {
         let Some((_, origin, dir)) = self.grid_ray(pos, rect) else { return };
         let colors: Vec<u8> = match self.fill_pattern {
             Pattern::Solid => vec![self.color],
@@ -168,15 +202,22 @@ impl VBuildApp {
         let selected = self.selected;
         self.edit(|project| {
             let Some(object) = project.object_mut(selected) else { return false };
-            let Some(hit) = raycast::voxels(&object.grid, origin, dir) else { return false };
-            fill::fill(&mut object.grid, hit.voxel, &settings)
+            let start = if walls {
+                raycast::walls(&object.grid, origin, dir).map(|hit| hit.adjacent())
+            } else {
+                raycast::voxels(&object.grid, origin, dir).map(|hit| hit.voxel)
+            };
+            let Some(start) = start else { return false };
+            fill::fill(&mut object.grid, start, &settings)
         });
     }
 
-    fn begin_stroke(&mut self, pos: Pos2, rect: Rect, alt: bool, shift: bool) {
+    fn begin_stroke(&mut self, pos: Pos2, rect: Rect, alt: bool, ctrl: bool, shift: bool) {
         self.flush_edit();
         self.status.clear();
-        let tool = if alt { Tool::Pick } else { self.tool };
+        // Ctrl + click takes a colour, whatever the tool.
+        let tool = if ctrl { Tool::Pick } else { self.tool };
+        let walls = alt && uses_walls(tool);
         match tool {
             Tool::Pick => {
                 if let Some((_, index, _, _)) = self.pick_any(pos, rect) {
@@ -192,7 +233,11 @@ impl VBuildApp {
                 return;
             }
             Tool::Fill => {
-                self.fill_at(pos, rect);
+                self.fill_at(pos, rect, walls);
+                return;
+            }
+            Tool::Mirror | Tool::Repeat => {
+                self.aim_modify(pos, rect, walls);
                 return;
             }
             _ => {}
@@ -202,7 +247,7 @@ impl VBuildApp {
         let mut stroke = Stroke {
             before,
             tool,
-            shape: self.shape,
+            shape: if tool == Tool::SelectVoxels { Shape::Box } else { self.shape },
             object: self.selected,
             changed: false,
             base: Arc::new(Grid::new(IVec3::ONE)),
@@ -217,7 +262,39 @@ impl VBuildApp {
             plane_normal: Vec3::Z,
             vertical_only: shift,
             applied: IVec3::ZERO,
+            walls,
+            region: (IVec3::ZERO, IVec3::ZERO),
         };
+
+        if tool == Tool::MoveVoxels {
+            let Some(selection) = self.voxel_selection.filter(|s| s.object == self.selected)
+            else {
+                self.status = "Select some voxels first with Select Voxels".into();
+                return;
+            };
+            let Some(object) = self.project.object(self.selected) else { return };
+            let place = self.project.placement(object);
+            let middle = (selection.lo.as_vec3() + (selection.hi + IVec3::ONE).as_vec3()) * 0.5;
+            let middle = place.grid_to_world(middle);
+            // Drag over the ground, unless the camera looks along it.
+            let (origin, dir) = self.camera.ray(pos, rect);
+            let facing = Vec3::new(dir.x, dir.y, 0.0).normalize_or(Vec3::Y);
+            let normal = if shift || dir.z.abs() < 0.25 { facing } else { Vec3::Z };
+            let denom = dir.dot(normal);
+            if denom.abs() < 1e-3 {
+                return;
+            }
+            let t = (middle - origin).dot(normal) / denom;
+            if t <= 0.0 {
+                return;
+            }
+            stroke.base = object.grid.clone();
+            stroke.region = (selection.lo, selection.hi);
+            stroke.start_point = origin + dir * t;
+            stroke.plane_normal = normal;
+            self.stroke = Some(stroke);
+            return;
+        }
 
         if tool == Tool::Move {
             let Some((id, _, _, point)) = self.pick_any(pos, rect) else { return };
@@ -238,7 +315,12 @@ impl VBuildApp {
             self.status = "The selected object is hidden".into();
             return;
         };
-        let Some(((cell, normal), hit)) = pick_target(&stroke.base, tool, origin, dir) else {
+        let Some(((cell, normal), hit)) = pick_target(&stroke.base, tool, origin, dir, walls)
+        else {
+            // Clicking away from the object clears the selection.
+            if tool == Tool::SelectVoxels {
+                self.voxel_selection = None;
+            }
             return;
         };
         if !stroke.base.contains(cell) {
@@ -262,6 +344,8 @@ impl VBuildApp {
         let Some(mut stroke) = self.stroke.take() else { return };
         if stroke.tool == Tool::Move {
             self.drag_object(&mut stroke, pos, rect);
+        } else if stroke.tool == Tool::MoveVoxels {
+            self.drag_voxels(&mut stroke, pos, rect);
         } else if let Some((_, origin, dir)) = self.grid_ray(pos, rect) {
             match stroke.shape {
                 Shape::Brush => self.paint_brush(&mut stroke, origin, dir),
@@ -282,20 +366,51 @@ impl VBuildApp {
         self.stroke = Some(stroke);
     }
 
-    fn drag_object(&mut self, stroke: &mut Stroke, pos: Pos2, rect: Rect) {
+    /// How far the pointer has taken the grabbed point across its plane, in world space.
+    fn drag_offset(&self, stroke: &Stroke, pos: Pos2, rect: Rect) -> Option<Vec3> {
         let (origin, dir) = self.camera.ray(pos, rect);
         let denom = dir.dot(stroke.plane_normal);
         if denom.abs() < 1e-3 {
-            return;
+            return None;
         }
         let t = (stroke.start_point - origin).dot(stroke.plane_normal) / denom;
         if t <= 0.0 {
+            return None;
+        }
+        let delta = origin + dir * t - stroke.start_point;
+        Some(if stroke.vertical_only { Vec3::new(0.0, 0.0, delta.z) } else { delta })
+    }
+
+    /// Moves the selected voxels with the pointer, as one undo step.
+    fn drag_voxels(&mut self, stroke: &mut Stroke, pos: Pos2, rect: Rect) {
+        let Some(offset) = self.drag_offset(stroke, pos, rect) else { return };
+        let Some(object) = self.project.object(stroke.object) else { return };
+        let place = self.project.placement(object);
+        let (lo, hi) = stroke.region;
+        // They stay inside the object, so nothing is lost off its edge.
+        let delta = place
+            .world_dir_to_grid(offset)
+            .round()
+            .as_ivec3()
+            .clamp(-lo, stroke.base.size() - IVec3::ONE - hi);
+        if delta == stroke.applied {
             return;
         }
-        let mut delta = origin + dir * t - stroke.start_point;
-        if stroke.vertical_only {
-            delta = Vec3::new(0.0, 0.0, delta.z);
+        let moved = ops::shift_region(&stroke.base, lo, hi, delta);
+        if let Some(object) = self.project.object_mut(stroke.object) {
+            object.grid = Arc::new(moved);
         }
+        stroke.applied = delta;
+        stroke.changed = delta != IVec3::ZERO;
+        self.voxel_selection = Some(VoxelSelection {
+            object: stroke.object,
+            lo: lo + delta,
+            hi: hi + delta,
+        });
+    }
+
+    fn drag_object(&mut self, stroke: &mut Stroke, pos: Pos2, rect: Rect) {
+        let Some(delta) = self.drag_offset(stroke, pos, rect) else { return };
         let delta = delta.round().as_ivec3().clamp(IVec3::splat(-2048), IVec3::splat(2048));
         if delta != stroke.applied {
             ops::move_object(&mut self.project, stroke.object, delta - stroke.applied);
@@ -305,7 +420,9 @@ impl VBuildApp {
     }
 
     fn paint_brush(&mut self, stroke: &mut Stroke, origin: Vec3, dir: Vec3) {
-        let Some(((cell, normal), _)) = pick_target(&stroke.base, stroke.tool, origin, dir) else {
+        let Some(((cell, normal), _)) =
+            pick_target(&stroke.base, stroke.tool, origin, dir, stroke.walls)
+        else {
             stroke.last = None;
             return;
         };
@@ -338,7 +455,8 @@ impl VBuildApp {
 
     /// The far corner or end point of a box or line drag.
     fn drag_end(stroke: &Stroke) -> IVec3 {
-        let direction = if stroke.tool == Tool::Attach { 1 } else { -1 };
+        // Depth goes into the object, which for a wall is along its normal.
+        let direction = if stroke.tool == Tool::Attach || stroke.walls { 1 } else { -1 };
         let end = stroke.current + stroke.normal * (stroke.depth * direction);
         end.clamp(IVec3::ZERO, stroke.base.size() - IVec3::ONE)
     }
@@ -346,7 +464,16 @@ impl VBuildApp {
     /// Applies anything still pending and records the undo step.
     pub(super) fn finish_stroke(&mut self) {
         let Some(mut stroke) = self.stroke.take() else { return };
-        if stroke.tool != Tool::Move && stroke.shape != Shape::Brush {
+        if stroke.tool == Tool::SelectVoxels {
+            let end = Self::drag_end(&stroke);
+            let (lo, hi) = (stroke.anchor.min(end), stroke.anchor.max(end));
+            self.voxel_selection = Some(VoxelSelection { object: stroke.object, lo, hi });
+            let count = ops::box_cells(lo, hi).filter(|c| stroke.base.get(*c) != 0).count();
+            let d = hi - lo + IVec3::ONE;
+            self.status = format!("Selected {} x {} x {} ({count} voxels)", d.x, d.y, d.z);
+            return;
+        }
+        if !moves(stroke.tool) && stroke.shape != Shape::Brush {
             // Drop the size readout shown during the drag.
             self.status.clear();
             let end = Self::drag_end(&stroke);
@@ -405,7 +532,7 @@ impl VBuildApp {
         let dragging_shape = self
             .stroke
             .as_ref()
-            .is_some_and(|s| s.tool != Tool::Move && s.shape != Shape::Brush);
+            .is_some_and(|s| !moves(s.tool) && s.shape != Shape::Brush);
         if dragging_shape {
             let notches: f32 = ui.input(|i| {
                 i.events
@@ -433,7 +560,7 @@ impl VBuildApp {
         // Tools.
         if let Some(pos) = pointer {
             if pressed && response.hovered() && self.dialog.is_none() && !self.menu_open {
-                self.begin_stroke(pos, rect, modifiers.alt, modifiers.shift);
+                self.begin_stroke(pos, rect, modifiers.alt, modifiers.command, modifiers.shift);
             }
             // A quick click can press and release within one frame.
             if down || pressed {
@@ -446,15 +573,33 @@ impl VBuildApp {
     }
 
     /// Outlines for the grid, bounds, mirrors and the tool preview.
-    fn guide_lines(&mut self, hover: Option<Pos2>, rect: Rect) -> Vec<Lines> {
+    fn guide_lines(
+        &mut self,
+        hover: Option<Pos2>,
+        rect: Rect,
+        alt: bool,
+        sheets: &mut Vec<Lines>,
+    ) -> Vec<Lines> {
         let mut lines = Vec::new();
         self.hover = None;
+        if self.settings.show_other_bounds {
+            let mut points = Vec::new();
+            for o in &self.project.objects {
+                if o.id != self.selected && !self.project.is_hidden(o) {
+                    let place = self.project.placement(o);
+                    box_lines(&place, IVec3::ZERO, o.grid.size() - IVec3::ONE, 0.0, &mut points);
+                }
+            }
+            lines.push(Lines { points, color: [0.95, 0.7, 0.35, 0.4], on_top: false });
+        }
         let Some(object) = self.project.object(self.selected) else { return lines };
         if self.project.is_hidden(object) {
             return lines;
         }
         let place = self.project.placement(object);
         let size = object.grid.size();
+        let tool = self.stroke.as_ref().map_or(self.tool, |s| s.tool);
+        let walls = self.stroke.as_ref().map_or(alt && uses_walls(tool), |s| s.walls);
 
         // Dark lines on a light background and the other way round.
         let ink = if theme::is_light(theme::current().theme.viewport) { 0.0 } else { 1.0 };
@@ -479,10 +624,20 @@ impl VBuildApp {
             lines.push(Lines { points: fine, color: line(0.07), on_top: false });
             lines.push(Lines { points: coarse, color: line(0.18), on_top: false });
         }
-        if self.settings.show_bounds {
+        if walls {
+            // With Alt held, the walls of this box are what the tool works on.
+            let mut points = Vec::new();
+            box_lines(&place, IVec3::ZERO, size - IVec3::ONE, 0.0, &mut points);
+            lines.push(Lines { points, color: [1.0, 0.8, 0.3, 0.8], on_top: true });
+        } else if self.settings.show_bounds {
             let mut points = Vec::new();
             box_lines(&place, IVec3::ZERO, size - IVec3::ONE, 0.0, &mut points);
             lines.push(Lines { points, color: [0.35, 0.65, 1.0, 0.35], on_top: false });
+        }
+        if let Some(selection) = self.voxel_selection.filter(|s| s.object == self.selected) {
+            let mut points = Vec::new();
+            box_lines(&place, selection.lo, selection.hi, 0.04, &mut points);
+            lines.push(Lines { points, color: [1.0, 0.9, 0.3, 1.0], on_top: true });
         }
 
         for axis in (0..3).filter(|a| self.mirror[*a]) {
@@ -507,12 +662,15 @@ impl VBuildApp {
             lines.push(Lines { points, color, on_top: false });
         }
 
+        if is_modify(tool) {
+            self.modify_guides(&place, &mut lines, sheets);
+        }
+
         // What the next click, or the drag in progress, will affect.
-        let tool = self.stroke.as_ref().map_or(self.tool, |s| s.tool);
         let mut cells: Option<(IVec3, IVec3)> = None;
         let mut inside = true;
         if let Some(stroke) = &self.stroke
-            && stroke.tool != Tool::Move
+            && !moves(stroke.tool)
             && stroke.shape != Shape::Brush
         {
             let end = Self::drag_end(stroke);
@@ -521,7 +679,7 @@ impl VBuildApp {
             self.status = format!("{} x {} x {}  (wheel adds depth)", d.x, d.y, d.z);
         }
         if cells.is_none()
-            && !matches!(tool, Tool::Move)
+            && !moves(tool)
             && let Some(pos) = hover
             && let Some((_, origin, dir)) = self.grid_ray(pos, rect)
         {
@@ -534,7 +692,7 @@ impl VBuildApp {
                 });
             let picked = grid.and_then(|g| {
                 let aim = if matches!(tool, Tool::Attach) { Tool::Attach } else { Tool::Paint };
-                pick_target(g, aim, origin, dir)
+                pick_target(g, aim, origin, dir, walls)
             });
             if let Some(((cell, normal), _)) = picked {
                 inside = (0..3).all(|a| cell[a] >= 0 && cell[a] < size[a]);
@@ -549,6 +707,8 @@ impl VBuildApp {
             }
         }
         if let Some((a, b)) = cells {
+            // These two only outline the face a click would use.
+            let symmetry = if is_modify(tool) { [false; 3] } else { self.mirror };
             let color = match tool {
                 _ if !inside => [1.0, 0.3, 0.3, 0.9],
                 Tool::Erase => [1.0, 0.45, 0.4, 1.0],
@@ -561,8 +721,8 @@ impl VBuildApp {
                 _ => [1.0, 1.0, 1.0, 0.9],
             };
             let mut points = Vec::new();
-            let mirror_a = ops::mirrored(a, size, self.mirror);
-            let mirror_b = ops::mirrored(b, size, self.mirror);
+            let mirror_a = ops::mirrored(a, size, symmetry);
+            let mirror_b = ops::mirrored(b, size, symmetry);
             if mirror_a.len() == mirror_b.len() {
                 for (a, b) in mirror_a.into_iter().zip(mirror_b) {
                     box_lines(&place, a, b, 0.03, &mut points);
@@ -575,8 +735,10 @@ impl VBuildApp {
         lines
     }
 
-    fn scene(&mut self, hover: Option<Pos2>, rect: Rect) -> Scene {
-        let lines = self.guide_lines(hover, rect);
+    fn scene(&mut self, hover: Option<Pos2>, rect: Rect, alt: bool) -> Scene {
+        let mut sheets = Vec::new();
+        let lines = self.guide_lines(hover, rect, alt, &mut sheets);
+        let ghosts = self.modify_ghosts();
         let mut palette = Box::new(self.project.palette);
         let mut glass = [false; 256];
         for i in 1..=255u8 {
@@ -610,6 +772,8 @@ impl VBuildApp {
             .collect();
         Scene {
             objects,
+            ghosts,
+            sheets,
             palette,
             glass,
             view_projection: self.camera.view_projection(rect.width() / rect.height()),
@@ -633,7 +797,12 @@ impl VBuildApp {
         painter.rect_filled(rect, 0.0, theme::current().theme.viewport);
         match self.renderer.clone() {
             Some(renderer) => {
-                let scene = self.scene(hover, rect);
+                let alt = ui.input(|i| i.modifiers.alt);
+                // The ribbon was drawn before this, so draw it again if Apply changed.
+                if self.refresh_preview() {
+                    ui.ctx().request_repaint();
+                }
+                let scene = self.scene(hover, rect, alt);
                 painter.add(egui::PaintCallback {
                     rect,
                     callback: Arc::new(egui_glow::CallbackFn::new(move |info, glow| {
@@ -662,8 +831,9 @@ impl VBuildApp {
                 {
                     CursorIcon::Grabbing
                 }
-                Tool::Move => CursorIcon::Move,
+                Tool::Move | Tool::MoveVoxels => CursorIcon::Move,
                 Tool::Select => CursorIcon::Default,
+                Tool::Mirror | Tool::Repeat => CursorIcon::PointingHand,
                 _ => CursorIcon::Crosshair,
             };
             ui.ctx().set_cursor_icon(icon);
@@ -693,6 +863,16 @@ impl VBuildApp {
             FontId::proportional(11.5),
             faint,
         );
+
+        if self.is_devbuild() {
+            painter.text(
+                rect.right_bottom() + vec2(-10.0, -26.0),
+                Align2::RIGHT_BOTTOM,
+                "DEVBUILD",
+                FontId::proportional(26.0),
+                ink.gamma_multiply(0.35),
+            );
+        }
 
         // Which way X, Y and Z point right now.
         let view: Mat4 = self.camera.view_projection(1.0);

@@ -22,6 +22,10 @@ pub enum Icon {
     Pick,
     Select,
     Move,
+    SelectVoxels,
+    MoveVoxels,
+    Mirror,
+    Repeat,
     Brush,
     BoxShape,
     Line,
@@ -240,6 +244,39 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32, faded: bo
             p.head(0.5, 0.98, 0.0, 1.0, accent);
             p.head(0.02, 0.5, -1.0, 0.0, accent);
             p.head(0.98, 0.5, 1.0, 0.0, accent);
+        }
+        Icon::SelectVoxels => {
+            for (a, corner, b) in [
+                ((0.1, 0.34), (0.1, 0.1), (0.34, 0.1)),
+                ((0.66, 0.1), (0.9, 0.1), (0.9, 0.34)),
+                ((0.1, 0.66), (0.1, 0.9), (0.34, 0.9)),
+                ((0.66, 0.9), (0.9, 0.9), (0.9, 0.66)),
+            ] {
+                p.line(&[a, corner, b], accent);
+            }
+            p.block(0.36, 0.36, 0.64, 0.64, c);
+        }
+        Icon::MoveVoxels => {
+            p.line(&[(0.5, 0.16), (0.5, 0.84)], c);
+            p.line(&[(0.16, 0.5), (0.84, 0.5)], c);
+            p.head(0.5, 0.02, 0.0, -1.0, accent);
+            p.head(0.5, 0.98, 0.0, 1.0, accent);
+            p.head(0.02, 0.5, -1.0, 0.0, accent);
+            p.head(0.98, 0.5, 1.0, 0.0, accent);
+            p.block(0.38, 0.38, 0.62, 0.62, AMBER);
+        }
+        Icon::Mirror => {
+            // A shape, the mirror line and the faint reflection.
+            for y in [0.04, 0.28, 0.52, 0.76] {
+                p.line(&[(0.5, y), (0.5, y + 0.16)], c);
+            }
+            p.fill(&[(0.04, 0.82), (0.34, 0.18), (0.34, 0.82)], accent);
+            p.closed(&[(0.96, 0.82), (0.66, 0.18), (0.66, 0.82)], c);
+        }
+        Icon::Repeat => {
+            p.block(0.02, 0.56, 0.3, 0.84, accent);
+            p.block(0.36, 0.38, 0.64, 0.66, accent.gamma_multiply(0.65));
+            p.rect(0.7, 0.2, 0.98, 0.48, c);
         }
         Icon::Brush => {
             p.dot(0.5, 0.5, 0.24, accent);

@@ -111,6 +111,142 @@ pub fn apply(
     true
 }
 
+/// A copy of `grid` with the voxels in the box `lo..=hi` moved by `delta`. The cells
+/// they leave are emptied, and they replace whatever they land on. Anything that
+/// would land outside the grid is dropped.
+pub fn shift_region(grid: &Grid, lo: IVec3, hi: IVec3, delta: IVec3) -> Grid {
+    let mut out = grid.clone();
+    let moved: Vec<(IVec3, u8)> = box_cells(lo, hi)
+        .filter_map(|p| Some((p, grid.get(p))).filter(|(_, v)| *v != 0))
+        .collect();
+    for (p, _) in &moved {
+        out.set(*p, 0);
+    }
+    for (p, value) in moved {
+        out.set(p + delta, value);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- mirror and repeat
+
+/// A box of cells, both corners included.
+pub type Region = (IVec3, IVec3);
+
+/// A mirror plane square to one axis.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Plane {
+    pub axis: usize,
+    /// Twice the position in cells, so even values lie between two layers of
+    /// voxels and odd values run through the middle of one.
+    pub twice: i32,
+    /// Copy the side with the higher coordinates onto the lower one.
+    pub from_high: bool,
+}
+
+impl Plane {
+    pub fn reflect(self, mut p: IVec3) -> IVec3 {
+        p[self.axis] = self.twice - 1 - p[self.axis];
+        p
+    }
+
+    /// Whether the cell is on the side that gets overwritten.
+    fn receives(self, p: IVec3) -> bool {
+        let side = 2 * p[self.axis] + 1 - self.twice;
+        if self.from_high { side < 0 } else { side > 0 }
+    }
+}
+
+/// The result of mirroring or repeating, which may be larger than the grid it came from.
+pub struct Rebuilt {
+    pub grid: Grid,
+    /// How far the old voxels moved inside the grid to make room.
+    pub shift: IVec3,
+    /// New voxels left out because an object cannot be that large.
+    pub dropped: usize,
+}
+
+fn inside(region: Option<Region>, p: IVec3) -> bool {
+    region.is_none_or(|(lo, hi)| p.cmpge(lo).all() && p.cmple(hi).all())
+}
+
+fn bounds(cells: impl Iterator<Item = IVec3>) -> Option<Region> {
+    cells.fold(None, |acc, p| match acc {
+        None => Some((p, p)),
+        Some((lo, hi)) => Some((lo.min(p), hi.max(p))),
+    })
+}
+
+/// Bounds of the voxels in `region`, or in the whole grid without one.
+pub fn source_bounds(grid: &Grid, region: Option<Region>) -> Option<Region> {
+    bounds(grid.voxels().map(|(p, _)| p).filter(|p| inside(region, *p)))
+}
+
+/// Copies `grid`, without the cells `clear` picks, into one large enough to also
+/// hold the box `added`, then writes the new voxels. Coordinates given to `write`
+/// are those of the old grid.
+fn compose(
+    grid: &Grid,
+    added: Region,
+    clear: impl Fn(IVec3) -> bool,
+    write: impl FnOnce(&mut dyn FnMut(IVec3, u8)),
+) -> Rebuilt {
+    let size = grid.size();
+    let lo = added.0.min(IVec3::ZERO);
+    let end = (added.1 + IVec3::ONE).max(size);
+    // The old voxels always stay, so the room to grow is what the limit leaves.
+    let shift = (-lo).min(IVec3::splat(MAX_DIM) - size);
+    let mut out = Grid::new((end + shift).min(IVec3::splat(MAX_DIM)));
+    for (p, v) in grid.voxels() {
+        if !clear(p) {
+            out.set(p + shift, v);
+        }
+    }
+    let mut dropped = 0;
+    write(&mut |p, v| {
+        if out.contains(p + shift) {
+            out.set(p + shift, v);
+        } else {
+            dropped += 1;
+        }
+    });
+    Rebuilt { grid: out, shift, dropped }
+}
+
+/// Reflects the voxels on one side of `plane` onto the other. Only voxels in
+/// `region` are copied, if one is given. With `replace`, whatever was where the
+/// reflection goes is removed, so the two sides end up identical. Returns `None`
+/// when there is nothing to copy.
+pub fn mirror(grid: &Grid, region: Option<Region>, plane: Plane, replace: bool) -> Option<Rebuilt> {
+    let source = || {
+        grid.voxels()
+            .filter(|(p, _)| inside(region, *p) && !plane.receives(*p))
+    };
+    let (lo, hi) = bounds(source().map(|(p, _)| p))?;
+    let (a, b) = (plane.reflect(lo), plane.reflect(hi));
+    let clear = |p| replace && plane.receives(p) && inside(region, plane.reflect(p));
+    Some(compose(grid, (a.min(b), a.max(b)), clear, |put| {
+        for (p, v) in source() {
+            put(plane.reflect(p), v);
+        }
+    }))
+}
+
+/// Places `count` further copies of the voxels in `region` (or of all of them),
+/// each `step` on from the one before. Returns `None` when there is nothing to copy.
+pub fn repeat(grid: &Grid, region: Option<Region>, step: IVec3, count: u32) -> Option<Rebuilt> {
+    let (lo, hi) = source_bounds(grid, region)?;
+    let last = step * count as i32;
+    let source = || grid.voxels().filter(|(p, _)| inside(region, *p));
+    Some(compose(grid, (lo.min(lo + last), hi.max(hi + last)), |_| false, |put| {
+        for i in 1..=count as i32 {
+            for (p, v) in source() {
+                put(p + step * i, v);
+            }
+        }
+    }))
+}
+
 // ---------------------------------------------------------------- objects
 
 /// Moves an object by `delta` in world space.
@@ -162,12 +298,17 @@ fn regrid(project: &mut Project, id: u64, size: IVec3, shift: IVec3) {
     for (p, v) in object.grid.voxels() {
         grid.set(p + shift, v);
     }
+    set_grid(project, id, grid, shift);
+}
+
+/// Gives an object a new grid in which the old voxels sit `shift` cells further
+/// on, moving the object so that they stay where they were in the world.
+pub fn set_grid(project: &mut Project, id: u64, grid: Grid, shift: IVec3) {
+    let Some(object) = project.object_mut(id) else { return };
     // See `Placement`: world = pos + rot * (cell - floor(size / 2)).
-    let offset = object.local.rot.apply(shift - size / 2 + old_size / 2);
-    if let Some(o) = project.object_mut(id) {
-        o.local.pos -= offset;
-        o.grid = Arc::new(grid);
-    }
+    let offset = object.local.rot.apply(shift - grid.size() / 2 + object.grid.size() / 2);
+    object.local.pos -= offset;
+    object.grid = Arc::new(grid);
 }
 
 /// Resizes an object, growing evenly on X and Y and upwards on Z.
@@ -510,6 +651,71 @@ mod tests {
         assert_eq!(project.palette[v as usize], [1, 2, 3, 255]);
         assert_ne!(project.palette[57], [1, 2, 3, 255]);
         let _ = sid;
+    }
+
+    #[test]
+    fn moving_a_region_replaces_what_it_lands_on() {
+        let mut grid = Grid::new(IVec3::splat(8));
+        grid.set(IVec3::new(1, 1, 1), 5);
+        grid.set(IVec3::new(2, 1, 1), 6);
+        grid.set(IVec3::new(3, 1, 1), 7);
+        // Move the first two one cell along X; they land on the third.
+        let moved = shift_region(&grid, IVec3::new(1, 1, 1), IVec3::new(2, 1, 1), IVec3::X);
+        assert_eq!(moved.get(IVec3::new(1, 1, 1)), 0);
+        assert_eq!(moved.get(IVec3::new(2, 1, 1)), 5);
+        assert_eq!(moved.get(IVec3::new(3, 1, 1)), 6);
+        assert_eq!(moved.count(), 2);
+        // The original is untouched, and a zero move changes nothing.
+        assert_eq!(grid.count(), 3);
+        assert!(shift_region(&grid, IVec3::ZERO, IVec3::splat(7), IVec3::ZERO) == grid);
+    }
+
+    #[test]
+    fn mirroring_copies_one_side_and_grows_the_grid() {
+        let mut grid = Grid::new(IVec3::splat(4));
+        grid.set(IVec3::new(0, 0, 0), 1);
+        grid.set(IVec3::new(3, 0, 0), 2);
+        // About the middle: the low side replaces the high one.
+        let middle = Plane { axis: 0, twice: 4, from_high: false };
+        let out = mirror(&grid, None, middle, true).unwrap();
+        assert_eq!((out.grid.get(IVec3::new(0, 0, 0)), out.grid.get(IVec3::new(3, 0, 0))), (1, 1));
+        assert_eq!(out.shift, IVec3::ZERO);
+        // The other direction.
+        let out = mirror(&grid, None, Plane { from_high: true, ..middle }, true).unwrap();
+        assert_eq!(out.grid.get(IVec3::new(0, 0, 0)), 2);
+        // About the low face, which needs room below.
+        let low = Plane { axis: 0, twice: 0, from_high: true };
+        let out = mirror(&grid, None, low, true).unwrap();
+        assert_eq!(out.grid.size().x, 8);
+        assert_eq!(out.shift, IVec3::new(4, 0, 0));
+        assert_eq!(out.grid.count(), 4);
+        assert_eq!(out.grid.get(IVec3::new(0, 0, 0)), 2);
+        // Through a layer of voxels, that layer stays single.
+        let through = Plane { axis: 0, twice: 7, from_high: false };
+        let out = mirror(&grid, None, through, true).unwrap();
+        assert_eq!(out.grid.count(), 3);
+        assert_eq!(out.grid.get(IVec3::new(6, 0, 0)), 1);
+        // Nothing on the side to be copied.
+        assert!(mirror(&grid, None, Plane { axis: 0, twice: -2, from_high: false }, true).is_none());
+    }
+
+    #[test]
+    fn repeating_places_copies_and_keeps_the_object_still() {
+        let (mut project, id) = one_voxel();
+        let at = IVec3::new(3, 4, 5);
+        let before = world_cell(&project, id, at);
+        let out = repeat(&project.object(id).unwrap().grid, None, IVec3::new(-2, 0, 0), 3).unwrap();
+        assert_eq!(out.grid.count(), 4);
+        assert_eq!(out.shift, IVec3::new(3, 0, 0));
+        assert_eq!(out.dropped, 0);
+        let shift = out.shift;
+        set_grid(&mut project, id, out.grid, shift);
+        assert_eq!(world_cell(&project, id, at + shift), before);
+        // An object cannot grow past the limit.
+        let mut grid = Grid::new(IVec3::new(MAX_DIM, 1, 1));
+        grid.set(IVec3::ZERO, 1);
+        let out = repeat(&grid, None, IVec3::new(200, 0, 0), 2).unwrap();
+        assert_eq!((out.grid.size().x, out.grid.count(), out.dropped), (MAX_DIM, 2, 1));
     }
 
     #[test]

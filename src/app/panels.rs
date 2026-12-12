@@ -597,9 +597,15 @@ impl VBuildApp {
 
     pub(super) fn status_bar(&mut self, ui: &mut Ui) {
         let hint = match (self.tool, self.shape) {
-            (Tool::Attach, Shape::Brush) => "Attach: click or drag on a face or the floor to add voxels",
-            (Tool::Erase, Shape::Brush) => "Erase: click or drag over voxels to remove them",
-            (Tool::Paint, Shape::Brush) => "Paint: click or drag over voxels to recolour them",
+            (Tool::Attach, Shape::Brush) => {
+                "Attach: click or drag on a face or the floor to add voxels; hold Alt for the object's walls"
+            }
+            (Tool::Erase, Shape::Brush) => {
+                "Erase: click or drag over voxels to remove them; hold Alt for the object's walls"
+            }
+            (Tool::Paint, Shape::Brush) => {
+                "Paint: click or drag over voxels to recolour them; hold Alt for the object's walls"
+            }
             (Tool::Attach | Tool::Erase | Tool::Paint, Shape::Box) => {
                 "Box: drag across a face; turn the wheel while dragging for depth"
             }
@@ -612,7 +618,13 @@ impl VBuildApp {
             (Tool::Fill, _) => {
                 "Fill: click a voxel; Shift or Ctrl + click the palette to choose the mix"
             }
-            (Tool::Pick, _) => "Pick: click a voxel to use its colour",
+            (Tool::Pick, _) => "Pick: click a voxel to use its colour (Ctrl + click works with any tool)",
+            (Tool::SelectVoxels, _) => {
+                "Select Voxels: drag a box over a face, wheel adds depth; hold Alt for the object's walls"
+            }
+            (Tool::MoveVoxels, _) => "Move Voxels: drag the selection; hold Shift for height",
+            (Tool::Mirror, _) => "Mirror: click a face to put the plane there, then Enter to apply; hold Alt for the object's walls",
+            (Tool::Repeat, _) => "Repeat: click a face to say which way the copies go, then Enter to apply",
             (Tool::Select, _) => "Select: click an object",
             (Tool::Move, _) => "Move: drag an object; hold Shift for height",
         };

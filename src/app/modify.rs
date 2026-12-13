@@ -61,7 +61,8 @@ struct Key {
     tool: Tool,
     object: u64,
     version: u64,
-    region: Option<Region>,
+    /// Version of the selection, if there is one.
+    selection: Option<u64>,
     plane: Plane,
     replace: bool,
     step: IVec3,
@@ -104,19 +105,12 @@ impl VBuildApp {
         self.project.object(self.selected).filter(|o| !self.project.is_hidden(o))
     }
 
-    /// The selected voxels of the current object, if there are any.
-    pub(super) fn modify_region(&self) -> Option<Region> {
-        self.voxel_selection
-            .filter(|s| s.object == self.selected)
-            .map(|s| (s.lo, s.hi))
-    }
-
     /// Bounds of what is being mirrored or repeated, falling back to the whole grid.
     pub(super) fn modify_source(&self) -> Option<Region> {
         let object = self.modify_object()?;
-        let region = self.modify_region();
-        ops::source_bounds(&object.grid, region)
-            .or(region)
+        let selection = self.selection();
+        ops::source_bounds(&object.grid, selection.map(|s| &*s.mask))
+            .or(selection.map(|s| (s.lo, s.hi)))
             .or(Some((IVec3::ZERO, object.grid.size() - IVec3::ONE)))
     }
 
@@ -147,7 +141,7 @@ impl VBuildApp {
             tool: self.tool,
             object: object.id,
             version: object.grid.version(),
-            region: self.modify_region(),
+            selection: self.selection().map(|s| s.mask.version()),
             // Settings of the other tool must not make the preview stale.
             plane: if mirror { self.modify.plane } else { Plane { axis: 0, twice: 0, from_high: false } },
             replace: mirror && self.modify.replace,
@@ -184,9 +178,10 @@ impl VBuildApp {
             return false;
         }
         let Some(object) = self.project.object(key.object) else { return false };
+        let selected = self.selection().map(|s| &*s.mask);
         let result = match key.tool {
-            Tool::Mirror => ops::mirror(&object.grid, key.region, key.plane, key.replace),
-            _ => ops::repeat(&object.grid, key.region, key.step, key.count),
+            Tool::Mirror => ops::mirror(&object.grid, selected, key.plane, key.replace),
+            _ => ops::repeat(&object.grid, selected, key.step, key.count),
         };
         let (added, removed, changes) = match &result {
             Some(result) => difference(&object.grid, result),
@@ -220,16 +215,14 @@ impl VBuildApp {
         let Some(preview) = self.modify.preview.take() else { return };
         let (Some(result), key) = (preview.result, preview.key) else { return };
         let (shift, dropped, grid) = (result.shift, result.dropped, result.grid);
+        let (size, selection) = (grid.size(), self.voxel_selection.clone());
         self.edit(|p| {
             ops::set_grid(p, key.object, grid, shift);
             true
         });
         // Cell coordinates moved if the object had to grow.
-        if let Some(s) = &mut self.voxel_selection
-            && s.object == key.object
-        {
-            s.lo += shift;
-            s.hi += shift;
+        if let Some(s) = selection.filter(|s| s.object == key.object) {
+            self.voxel_selection = s.moved(shift, size);
         }
         self.follow_resize();
         self.modify.done = self.modify_key();

@@ -620,7 +620,7 @@ impl VBuildApp {
             }
             (Tool::Pick, _) => "Pick: click a voxel to use its colour (Ctrl + click works with any tool)",
             (Tool::SelectVoxels, _) => {
-                "Select Voxels: drag a box over a face, wheel adds depth; hold Alt for the object's walls"
+                "Select Voxels: box (2), brush (1) or colour (3); hold Shift to add, Alt for the object's walls"
             }
             (Tool::MoveVoxels, _) => "Move Voxels: drag the selection; hold Shift for height",
             (Tool::Mirror, _) => "Mirror: click a face to put the plane there, then Enter to apply; hold Alt for the object's walls",

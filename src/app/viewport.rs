@@ -14,7 +14,8 @@ use vbuild::raycast::{self, Hit};
 
 use super::modify::is_modify;
 use super::renderer::{DrawObject, Lines, Scene};
-use super::{Shape, Tool, VBuildApp, VoxelSelection, theme};
+use super::select::{SelectBy, VoxelSelection};
+use super::{Shape, Tool, VBuildApp, theme};
 
 /// A mouse drag that is editing the document.
 pub struct Stroke {
@@ -42,8 +43,8 @@ pub struct Stroke {
     applied: IVec3,
     /// Started with Alt: the tool works on the walls of the object's box.
     walls: bool,
-    /// The box of cells being moved, for Move Voxels.
-    region: (IVec3, IVec3),
+    /// What is being moved, for Move Voxels.
+    selection: Option<VoxelSelection>,
 }
 
 /// Which cell a tool would act on, and the face normal that was hit.
@@ -247,7 +248,11 @@ impl VBuildApp {
         let mut stroke = Stroke {
             before,
             tool,
-            shape: if tool == Tool::SelectVoxels { Shape::Box } else { self.shape },
+            shape: match (tool, self.select_by) {
+                (Tool::SelectVoxels, SelectBy::Brush) => Shape::Brush,
+                (Tool::SelectVoxels, _) => Shape::Box,
+                _ => self.shape,
+            },
             object: self.selected,
             changed: false,
             base: Arc::new(Grid::new(IVec3::ONE)),
@@ -263,12 +268,11 @@ impl VBuildApp {
             vertical_only: shift,
             applied: IVec3::ZERO,
             walls,
-            region: (IVec3::ZERO, IVec3::ZERO),
+            selection: None,
         };
 
         if tool == Tool::MoveVoxels {
-            let Some(selection) = self.voxel_selection.filter(|s| s.object == self.selected)
-            else {
+            let Some(selection) = self.selection().cloned() else {
                 self.status = "Select some voxels first with Select Voxels".into();
                 return;
             };
@@ -289,7 +293,7 @@ impl VBuildApp {
                 return;
             }
             stroke.base = object.grid.clone();
-            stroke.region = (selection.lo, selection.hi);
+            stroke.selection = Some(selection);
             stroke.start_point = origin + dir * t;
             stroke.plane_normal = normal;
             self.stroke = Some(stroke);
@@ -315,12 +319,24 @@ impl VBuildApp {
             self.status = "The selected object is hidden".into();
             return;
         };
-        let Some(((cell, normal), hit)) = pick_target(&stroke.base, tool, origin, dir, walls)
-        else {
-            // Clicking away from the object clears the selection.
-            if tool == Tool::SelectVoxels {
+        if tool == Tool::SelectVoxels {
+            if self.select_by == SelectBy::Colour {
+                self.select_colour(origin, dir, walls, shift);
+                return;
+            }
+            // Without Shift a new selection replaces the old one, so clicking away
+            // from the object clears it.
+            if !shift {
                 self.voxel_selection = None;
             }
+            // The brush can start off the object and be dragged onto it.
+            if self.select_by == SelectBy::Brush {
+                self.stroke = Some(stroke);
+                return;
+            }
+        }
+        let Some(((cell, normal), hit)) = pick_target(&stroke.base, tool, origin, dir, walls)
+        else {
             return;
         };
         if !stroke.base.contains(cell) {
@@ -386,7 +402,8 @@ impl VBuildApp {
         let Some(offset) = self.drag_offset(stroke, pos, rect) else { return };
         let Some(object) = self.project.object(stroke.object) else { return };
         let place = self.project.placement(object);
-        let (lo, hi) = stroke.region;
+        let Some(selection) = &stroke.selection else { return };
+        let (lo, hi) = (selection.lo, selection.hi);
         // They stay inside the object, so nothing is lost off its edge.
         let delta = place
             .world_dir_to_grid(offset)
@@ -396,17 +413,13 @@ impl VBuildApp {
         if delta == stroke.applied {
             return;
         }
-        let moved = ops::shift_region(&stroke.base, lo, hi, delta);
+        let moved = ops::shift_selected(&stroke.base, &selection.mask, delta);
         if let Some(object) = self.project.object_mut(stroke.object) {
             object.grid = Arc::new(moved);
         }
         stroke.applied = delta;
         stroke.changed = delta != IVec3::ZERO;
-        self.voxel_selection = Some(VoxelSelection {
-            object: stroke.object,
-            lo: lo + delta,
-            hi: hi + delta,
-        });
+        self.voxel_selection = selection.moved(delta, stroke.base.size());
     }
 
     fn drag_object(&mut self, stroke: &mut Stroke, pos: Pos2, rect: Rect) {
@@ -442,7 +455,13 @@ impl VBuildApp {
         let cells = path.into_iter().flat_map(|c| {
             ops::brush_cells(brush_centre(c, stroke.normal, size, stroke.tool), size, round)
         });
-        if let Some(object) = self.project.object_mut(stroke.object) {
+        if stroke.tool == Tool::SelectVoxels {
+            // The brush takes voxels, not the empty cells around them.
+            let voxels = cells.filter(|p| stroke.base.get(*p) != 0);
+            let current = self.voxel_selection.take();
+            self.voxel_selection =
+                VoxelSelection::with_cells(current, stroke.object, stroke.base.size(), voxels);
+        } else if let Some(object) = self.project.object_mut(stroke.object) {
             stroke.changed |= ops::apply(
                 &mut object.grid,
                 cells,
@@ -465,12 +484,15 @@ impl VBuildApp {
     pub(super) fn finish_stroke(&mut self) {
         let Some(mut stroke) = self.stroke.take() else { return };
         if stroke.tool == Tool::SelectVoxels {
-            let end = Self::drag_end(&stroke);
-            let (lo, hi) = (stroke.anchor.min(end), stroke.anchor.max(end));
-            self.voxel_selection = Some(VoxelSelection { object: stroke.object, lo, hi });
-            let count = ops::box_cells(lo, hi).filter(|c| stroke.base.get(*c) != 0).count();
-            let d = hi - lo + IVec3::ONE;
-            self.status = format!("Selected {} x {} x {} ({count} voxels)", d.x, d.y, d.z);
+            // The brush has selected as it went; a box is added on release.
+            if stroke.shape == Shape::Box {
+                let end = Self::drag_end(&stroke);
+                let current = self.voxel_selection.take();
+                let size = stroke.base.size();
+                self.voxel_selection =
+                    VoxelSelection::with_box(current, stroke.object, size, stroke.anchor, end);
+            }
+            self.describe_selection();
             return;
         }
         if !moves(stroke.tool) && stroke.shape != Shape::Brush {
@@ -634,7 +656,7 @@ impl VBuildApp {
             box_lines(&place, IVec3::ZERO, size - IVec3::ONE, 0.0, &mut points);
             lines.push(Lines { points, color: [0.35, 0.65, 1.0, 0.35], on_top: false });
         }
-        if let Some(selection) = self.voxel_selection.filter(|s| s.object == self.selected) {
+        if let Some(selection) = self.selection() {
             let mut points = Vec::new();
             box_lines(&place, selection.lo, selection.hi, 0.04, &mut points);
             lines.push(Lines { points, color: [1.0, 0.9, 0.3, 1.0], on_top: true });
@@ -697,8 +719,11 @@ impl VBuildApp {
             if let Some(((cell, normal), _)) = picked {
                 inside = (0..3).all(|a| cell[a] >= 0 && cell[a] < size[a]);
                 self.hover = Some((cell, inside));
-                let brush = matches!(tool, Tool::Attach | Tool::Erase | Tool::Paint)
-                    && self.shape != Shape::Box;
+                let brush = match tool {
+                    Tool::Attach | Tool::Erase | Tool::Paint => self.shape != Shape::Box,
+                    Tool::SelectVoxels => self.select_by == SelectBy::Brush,
+                    _ => false,
+                };
                 let n = if brush { self.brush_size } else { 1 };
                 let normal = if normal == IVec3::ZERO { IVec3::Z } else { normal };
                 let centre = brush_centre(cell, normal, n, tool);
@@ -707,11 +732,16 @@ impl VBuildApp {
             }
         }
         if let Some((a, b)) = cells {
-            // These two only outline the face a click would use.
-            let symmetry = if is_modify(tool) { [false; 3] } else { self.mirror };
+            // Symmetry is for edits; aiming and selecting stay where they are.
+            let symmetry = if is_modify(tool) || tool == Tool::SelectVoxels {
+                [false; 3]
+            } else {
+                self.mirror
+            };
             let color = match tool {
                 _ if !inside => [1.0, 0.3, 0.3, 0.9],
                 Tool::Erase => [1.0, 0.45, 0.4, 1.0],
+                Tool::SelectVoxels => [1.0, 0.9, 0.3, 1.0],
                 Tool::Attach | Tool::Paint | Tool::Fill => {
                     let c = self.project.palette[self.color as usize];
                     // Brighten so dark colours still show against the scene.
@@ -738,7 +768,8 @@ impl VBuildApp {
     fn scene(&mut self, hover: Option<Pos2>, rect: Rect, alt: bool) -> Scene {
         let mut sheets = Vec::new();
         let lines = self.guide_lines(hover, rect, alt, &mut sheets);
-        let ghosts = self.modify_ghosts();
+        let mut ghosts: Vec<_> = self.highlight_ghost().into_iter().collect();
+        ghosts.extend(self.modify_ghosts());
         let mut palette = Box::new(self.project.palette);
         let mut glass = [false; 256];
         for i in 1..=255u8 {
@@ -799,7 +830,7 @@ impl VBuildApp {
             Some(renderer) => {
                 let alt = ui.input(|i| i.modifiers.alt);
                 // The ribbon was drawn before this, so draw it again if Apply changed.
-                if self.refresh_preview() {
+                if self.refresh_highlight() | self.refresh_preview() {
                     ui.ctx().request_repaint();
                 }
                 let scene = self.scene(hover, rect, alt);

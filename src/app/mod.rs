@@ -10,6 +10,7 @@ mod panels;
 mod recent;
 mod renderer;
 mod ribbon;
+mod select;
 mod settings;
 mod settings_window;
 mod theme;
@@ -37,6 +38,7 @@ use vbuild::{ops, palette, vox};
 use camera::{Camera, View};
 use recent::Recent;
 use renderer::Renderer;
+use select::{SelectBy, VoxelSelection};
 use settings::Settings;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,14 +60,6 @@ pub enum Tool {
     Mirror,
     /// Place copies of voxels in a row.
     Repeat,
-}
-
-/// A box of cells in one object, chosen with Select Voxels.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct VoxelSelection {
-    pub object: u64,
-    pub lo: IVec3,
-    pub hi: IVec3,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,6 +169,12 @@ pub struct VBuildApp {
     tool: Tool,
     shape: Shape,
     voxel_selection: Option<VoxelSelection>,
+    /// The selected voxels, ready to draw.
+    highlight: select::Highlight,
+    /// How Select Voxels picks cells.
+    select_by: SelectBy,
+    /// Selecting by colour takes only the voxels joined to the clicked one.
+    colour_connected: bool,
     brush_size: i32,
     brush_round: bool,
     mirror: [bool; 3],
@@ -260,6 +260,9 @@ impl VBuildApp {
             tool: Tool::Attach,
             shape: Shape::Brush,
             voxel_selection: None,
+            highlight: select::Highlight::default(),
+            select_by: SelectBy::Box,
+            colour_connected: false,
             brush_size: settings.start_brush_size,
             brush_round: settings.start_brush_round,
             mirror: [false; 3],
@@ -339,12 +342,14 @@ impl VBuildApp {
             self.selected = self.project.objects.first().map_or(0, |o| o.id);
         }
         // Voxels can be selected only while they are still inside their object.
-        if let Some(s) = self.voxel_selection {
-            let size = self.project.object(s.object).map(|o| o.grid.size());
-            self.voxel_selection = size.and_then(|size| {
-                let (lo, hi) = (s.lo.max(IVec3::ZERO), s.hi.min(size - IVec3::ONE));
-                lo.cmple(hi).all().then_some(VoxelSelection { lo, hi, ..s })
-            });
+        if let Some(s) = &self.voxel_selection {
+            match self.project.object(s.object).map(|o| o.grid.size()) {
+                None => self.voxel_selection = None,
+                Some(size) if size != s.mask.size() => {
+                    self.voxel_selection = s.moved(IVec3::ZERO, size);
+                }
+                Some(_) => {}
+            }
         }
     }
 
@@ -783,8 +788,9 @@ impl VBuildApp {
             }),
             Command::SelectAllVoxels => {
                 if let Some(object) = self.project.object(selected) {
-                    let hi = object.grid.size() - IVec3::ONE;
-                    self.voxel_selection = Some(VoxelSelection { object: selected, lo: IVec3::ZERO, hi });
+                    let size = object.grid.size();
+                    self.voxel_selection =
+                        VoxelSelection::with_box(None, selected, size, IVec3::ZERO, size - IVec3::ONE);
                     let keeps = matches!(self.tool, Tool::SelectVoxels | Tool::MoveVoxels)
                         || modify::is_modify(self.tool);
                     if !keeps {
@@ -794,10 +800,11 @@ impl VBuildApp {
             }
             Command::Deselect => self.voxel_selection = None,
             Command::DeleteVoxels => {
-                if let Some(s) = self.voxel_selection.filter(|s| s.object == selected) {
+                if let Some(mask) = self.selection().map(|s| s.mask.clone()) {
                     self.edit(|p| {
                         p.object_mut(selected).is_some_and(|o| {
-                            ops::apply(&mut o.grid, ops::box_cells(s.lo, s.hi), ops::Mode::Erase, 0, [false; 3])
+                            let cells = mask.voxels().map(|(p, _)| p);
+                            ops::apply(&mut o.grid, cells, ops::Mode::Erase, 0, [false; 3])
                         })
                     });
                 }
@@ -957,14 +964,20 @@ impl VBuildApp {
                     tool = Some(t);
                 }
             }
-            if on(none, Key::Num1) {
-                self.shape = Shape::Brush;
-            }
-            if on(none, Key::Num2) {
-                self.shape = Shape::Box;
-            }
-            if on(none, Key::Num3) {
-                self.shape = Shape::Line;
+            // The number keys choose the shape, or how to select.
+            let selecting = self.tool == Tool::SelectVoxels;
+            for (key, shape, by) in [
+                (Key::Num1, Shape::Brush, SelectBy::Brush),
+                (Key::Num2, Shape::Box, SelectBy::Box),
+                (Key::Num3, Shape::Line, SelectBy::Colour),
+            ] {
+                if on(none, key) {
+                    if selecting {
+                        self.select_by = by;
+                    } else {
+                        self.shape = shape;
+                    }
+                }
             }
             if on(none, Key::O) {
                 self.camera.orthographic = !self.camera.orthographic;

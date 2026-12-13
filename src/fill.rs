@@ -99,6 +99,28 @@ pub fn fill(grid: &mut Arc<Grid>, start: IVec3, fill: &Fill) -> bool {
     true
 }
 
+/// The voxels with the colour of the one at `start`: those joined to it through
+/// that colour, or every one in the grid.
+pub fn same_colour(grid: &Grid, start: IVec3, connected: bool) -> Vec<IVec3> {
+    let colour = grid.get(start);
+    if colour == 0 {
+        return Vec::new();
+    }
+    if !connected {
+        return grid.voxels().filter(|(_, v)| *v == colour).map(|(p, _)| p).collect();
+    }
+    let area = Fill {
+        pattern: Pattern::Solid,
+        scope: Scope::SameColor,
+        colors: &[],
+        seed: 0,
+        scale: 1.0,
+        detail: 1,
+        mirror: [false; 3],
+    };
+    targets(grid, start, &area)
+}
+
 /// The voxels in the fill's scope.
 fn targets(grid: &Grid, start: IVec3, fill: &Fill) -> Vec<IVec3> {
     if fill.scope == Scope::Object {

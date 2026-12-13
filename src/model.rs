@@ -115,6 +115,32 @@ impl Grid {
         true
     }
 
+    /// Writes `value` to every cell of the box `lo..=hi` that is inside the grid.
+    pub fn fill_box(&mut self, lo: IVec3, hi: IVec3, value: u8) {
+        let (lo, hi) = (lo.max(IVec3::ZERO), hi.min(self.size - IVec3::ONE));
+        if !lo.cmple(hi).all() {
+            return;
+        }
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                let start = self.offset(IVec3::new(lo.x, y, z));
+                for cell in &mut self.data[start..=start + (hi.x - lo.x) as usize] {
+                    let old = std::mem::replace(cell, value);
+                    if old != 0 {
+                        self.count -= 1;
+                        self.tally[old as usize] -= 1;
+                    }
+                    if value != 0 {
+                        self.count += 1;
+                        self.tally[value as usize] += 1;
+                    }
+                }
+            }
+        }
+        let stamp = next_stamp();
+        self.stamps.fill(stamp);
+    }
+
     /// Marks the chunk holding `p`, and neighbours that share a face or corner with it,
     /// so that meshes (including ambient occlusion) get rebuilt.
     fn touch(&mut self, p: IVec3) {

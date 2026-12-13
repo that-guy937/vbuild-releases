@@ -111,14 +111,12 @@ pub fn apply(
     true
 }
 
-/// A copy of `grid` with the voxels in the box `lo..=hi` moved by `delta`. The cells
-/// they leave are emptied, and they replace whatever they land on. Anything that
-/// would land outside the grid is dropped.
-pub fn shift_region(grid: &Grid, lo: IVec3, hi: IVec3, delta: IVec3) -> Grid {
+/// A copy of `grid` with the selected voxels moved by `delta`. The cells they leave
+/// are emptied, and they replace whatever they land on. Anything that would land
+/// outside the grid is dropped. `selected` is non-zero in the selected cells.
+pub fn shift_selected(grid: &Grid, selected: &Grid, delta: IVec3) -> Grid {
     let mut out = grid.clone();
-    let moved: Vec<(IVec3, u8)> = box_cells(lo, hi)
-        .filter_map(|p| Some((p, grid.get(p))).filter(|(_, v)| *v != 0))
-        .collect();
+    let moved: Vec<(IVec3, u8)> = grid.voxels().filter(|(p, _)| selected.get(*p) != 0).collect();
     for (p, _) in &moved {
         out.set(*p, 0);
     }
@@ -130,7 +128,7 @@ pub fn shift_region(grid: &Grid, lo: IVec3, hi: IVec3, delta: IVec3) -> Grid {
 
 // ---------------------------------------------------------------- mirror and repeat
 
-/// A box of cells, both corners included.
+/// The corners of a box of cells, both included.
 pub type Region = (IVec3, IVec3);
 
 /// A mirror plane square to one axis.
@@ -166,8 +164,9 @@ pub struct Rebuilt {
     pub dropped: usize,
 }
 
-fn inside(region: Option<Region>, p: IVec3) -> bool {
-    region.is_none_or(|(lo, hi)| p.cmpge(lo).all() && p.cmple(hi).all())
+/// Without a selection, everything counts as selected.
+fn inside(selected: Option<&Grid>, p: IVec3) -> bool {
+    selected.is_none_or(|cells| cells.get(p) != 0)
 }
 
 fn bounds(cells: impl Iterator<Item = IVec3>) -> Option<Region> {
@@ -177,9 +176,9 @@ fn bounds(cells: impl Iterator<Item = IVec3>) -> Option<Region> {
     })
 }
 
-/// Bounds of the voxels in `region`, or in the whole grid without one.
-pub fn source_bounds(grid: &Grid, region: Option<Region>) -> Option<Region> {
-    bounds(grid.voxels().map(|(p, _)| p).filter(|p| inside(region, *p)))
+/// Bounds of the selected voxels, or of all of them without a selection.
+pub fn source_bounds(grid: &Grid, selected: Option<&Grid>) -> Option<Region> {
+    bounds(grid.voxels().map(|(p, _)| p).filter(|p| inside(selected, *p)))
 }
 
 /// Copies `grid`, without the cells `clear` picks, into one large enough to also
@@ -213,18 +212,23 @@ fn compose(
     Rebuilt { grid: out, shift, dropped }
 }
 
-/// Reflects the voxels on one side of `plane` onto the other. Only voxels in
-/// `region` are copied, if one is given. With `replace`, whatever was where the
+/// Reflects the voxels on one side of `plane` onto the other. Only selected voxels
+/// are copied, if there is a selection. With `replace`, whatever was where the
 /// reflection goes is removed, so the two sides end up identical. Returns `None`
 /// when there is nothing to copy.
-pub fn mirror(grid: &Grid, region: Option<Region>, plane: Plane, replace: bool) -> Option<Rebuilt> {
+pub fn mirror(
+    grid: &Grid,
+    selected: Option<&Grid>,
+    plane: Plane,
+    replace: bool,
+) -> Option<Rebuilt> {
     let source = || {
         grid.voxels()
-            .filter(|(p, _)| inside(region, *p) && !plane.receives(*p))
+            .filter(|(p, _)| inside(selected, *p) && !plane.receives(*p))
     };
     let (lo, hi) = bounds(source().map(|(p, _)| p))?;
     let (a, b) = (plane.reflect(lo), plane.reflect(hi));
-    let clear = |p| replace && plane.receives(p) && inside(region, plane.reflect(p));
+    let clear = |p| replace && plane.receives(p) && inside(selected, plane.reflect(p));
     Some(compose(grid, (a.min(b), a.max(b)), clear, |put| {
         for (p, v) in source() {
             put(plane.reflect(p), v);
@@ -232,12 +236,12 @@ pub fn mirror(grid: &Grid, region: Option<Region>, plane: Plane, replace: bool) 
     }))
 }
 
-/// Places `count` further copies of the voxels in `region` (or of all of them),
-/// each `step` on from the one before. Returns `None` when there is nothing to copy.
-pub fn repeat(grid: &Grid, region: Option<Region>, step: IVec3, count: u32) -> Option<Rebuilt> {
-    let (lo, hi) = source_bounds(grid, region)?;
+/// Places `count` further copies of the selected voxels (or of all of them), each
+/// `step` on from the one before. Returns `None` when there is nothing to copy.
+pub fn repeat(grid: &Grid, selected: Option<&Grid>, step: IVec3, count: u32) -> Option<Rebuilt> {
+    let (lo, hi) = source_bounds(grid, selected)?;
     let last = step * count as i32;
-    let source = || grid.voxels().filter(|(p, _)| inside(region, *p));
+    let source = || grid.voxels().filter(|(p, _)| inside(selected, *p));
     Some(compose(grid, (lo.min(lo + last), hi.max(hi + last)), |_| false, |put| {
         for i in 1..=count as i32 {
             for (p, v) in source() {
@@ -660,14 +664,28 @@ mod tests {
         grid.set(IVec3::new(2, 1, 1), 6);
         grid.set(IVec3::new(3, 1, 1), 7);
         // Move the first two one cell along X; they land on the third.
-        let moved = shift_region(&grid, IVec3::new(1, 1, 1), IVec3::new(2, 1, 1), IVec3::X);
+        let mut selected = Grid::new(IVec3::splat(8));
+        selected.fill_box(IVec3::new(1, 1, 1), IVec3::new(2, 1, 1), 1);
+        assert_eq!(selected.count(), 2);
+        let moved = shift_selected(&grid, &selected, IVec3::X);
         assert_eq!(moved.get(IVec3::new(1, 1, 1)), 0);
         assert_eq!(moved.get(IVec3::new(2, 1, 1)), 5);
         assert_eq!(moved.get(IVec3::new(3, 1, 1)), 6);
         assert_eq!(moved.count(), 2);
         // The original is untouched, and a zero move changes nothing.
         assert_eq!(grid.count(), 3);
-        assert!(shift_region(&grid, IVec3::ZERO, IVec3::splat(7), IVec3::ZERO) == grid);
+        selected.fill_box(IVec3::splat(-4), IVec3::splat(40), 1);
+        assert_eq!(selected.count(), 512);
+        assert!(shift_selected(&grid, &selected, IVec3::ZERO) == grid);
+        // A selection need not be a box.
+        let mut some = Grid::new(IVec3::splat(8));
+        some.set(IVec3::new(1, 1, 1), 1);
+        some.set(IVec3::new(3, 1, 1), 1);
+        let moved = shift_selected(&grid, &some, IVec3::Y);
+        assert_eq!(moved.get(IVec3::new(2, 1, 1)), 6);
+        assert_eq!((moved.get(IVec3::new(1, 2, 1)), moved.get(IVec3::new(3, 2, 1))), (5, 7));
+        let out = repeat(&grid, Some(&some), IVec3::Z, 1).unwrap();
+        assert_eq!(out.grid.count(), 5);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use vbuild::teardown::{self, HOLE_INDEX, Material};
 
 use super::camera::View;
 use super::icons::{self, Icon};
+use super::select::SelectBy;
 use super::theme::{self, RibbonStyle};
 use super::{Command, Shape, Tab, Tool, VBuildApp, panels};
 
@@ -429,7 +430,7 @@ impl VBuildApp {
                 (Tool::Paint, Icon::Paint, "Paint", "Recolour voxels (P)"),
                 (Tool::Fill, Icon::Fill, "Fill", "Recolour areas: solid, random or noise (G)"),
                 (Tool::Pick, Icon::Pick, "Pick", "Take the colour of a voxel (I, or Ctrl + click with any tool)"),
-                (Tool::SelectVoxels, Icon::SelectVoxels, "Select\nVoxels", "Drag a box around voxels; wheel adds depth (S)"),
+                (Tool::SelectVoxels, Icon::SelectVoxels, "Select\nVoxels", "Select by box, brush or colour; Shift adds (S)"),
                 (Tool::MoveVoxels, Icon::MoveVoxels, "Move\nVoxels", "Drag the selected voxels; hold Shift to move up and down (T)"),
             ] {
                 if large(ui, icon, label, self.tool == tool, true, tip) {
@@ -451,7 +452,11 @@ impl VBuildApp {
             Tool::Mirror => return self.mirror_tool_groups(ui),
             Tool::Repeat => return self.repeat_groups(ui),
             Tool::Fill => self.fill_groups(ui),
-            Tool::SelectVoxels | Tool::MoveVoxels => self.selection_groups(ui),
+            Tool::SelectVoxels => {
+                self.select_by_groups(ui);
+                self.selection_groups(ui);
+            }
+            Tool::MoveVoxels => self.selection_groups(ui),
             _ => self.shape_groups(ui),
         }
         self.mirror_and_colour_groups(ui);
@@ -459,11 +464,8 @@ impl VBuildApp {
 
     /// What the Mirror and Repeat tools will work on.
     fn scope_label(&self) -> String {
-        match self.modify_region() {
-            Some((lo, hi)) => {
-                let d = hi - lo + IVec3::ONE;
-                format!("Selection\n{} x {} x {}", d.x, d.y, d.z)
-            }
+        match self.selection() {
+            Some(_) => format!("Selection\n{} voxels", self.selected_count()),
             None => "Whole\nobject".into(),
         }
     }
@@ -477,7 +479,7 @@ impl VBuildApp {
             }
             column(ui, |ui| {
                 ui.label(scope);
-                if self.modify_region().is_some() && small(ui, None, clear, false, true, "Clear the selection (Esc)") {
+                if self.selection().is_some() && small(ui, None, clear, false, true, "Clear the selection (Esc)") {
                     self.commands.push(Command::Deselect);
                 }
             });
@@ -590,8 +592,41 @@ impl VBuildApp {
         self.apply_group(ui, "Use whole object");
     }
 
+    /// How Select Voxels picks, and the settings of that way of picking.
+    fn select_by_groups(&mut self, ui: &mut Ui) {
+        group(ui, "Select by", |ui| {
+            column(ui, |ui| {
+                for (by, icon, label, tip) in [
+                    (SelectBy::Brush, Icon::Brush, "Brush", "Paint over voxels (1)"),
+                    (SelectBy::Box, Icon::BoxShape, "Box", "Drag out a box; wheel adds depth (2)"),
+                    (SelectBy::Colour, Icon::Palette, "Colour", "Click a voxel to take its colour (3)"),
+                ] {
+                    if small(ui, Some(icon), label, self.select_by == by, true, tip) {
+                        self.select_by = by;
+                    }
+                }
+            });
+        });
+        match self.select_by {
+            SelectBy::Brush => self.brush_group(ui, true),
+            SelectBy::Colour => group(ui, "Colour", |ui| {
+                column(ui, |ui| {
+                    let tip = "Every voxel of the clicked colour";
+                    if small(ui, None, "Everywhere", !self.colour_connected, true, tip) {
+                        self.colour_connected = false;
+                    }
+                    let tip = "Only those joined to the clicked voxel through that colour";
+                    if small(ui, None, "Touching", self.colour_connected, true, tip) {
+                        self.colour_connected = true;
+                    }
+                });
+            }),
+            SelectBy::Box => {}
+        }
+    }
+
     fn selection_groups(&mut self, ui: &mut Ui) {
-        let selection = self.voxel_selection.filter(|s| s.object == self.selected);
+        let selection = self.selection().map(|s| s.hi - s.lo + IVec3::ONE);
         group(ui, "Selection", |ui| {
             column(ui, |ui| {
                 if small(ui, Some(Icon::SelectVoxels), "Select all", false, true, "Select the whole object (Ctrl+A)") {
@@ -606,15 +641,15 @@ impl VBuildApp {
                 }
             });
             ui.label(match selection {
-                Some(s) => {
-                    let d = s.hi - s.lo + IVec3::ONE;
-                    format!("{} x {} x {}", d.x, d.y, d.z)
+                Some(d) => {
+                    let count = self.selected_count();
+                    format!("{count} voxels\nwithin\n{} x {} x {}", d.x, d.y, d.z)
                 }
                 None => "Nothing\nselected".into(),
             });
         });
-        group(ui, "Walls", |ui| {
-            ui.label("Hold Alt to work\non the walls of\nthe object's box");
+        group(ui, "Keys", |ui| {
+            ui.label("Shift: add to the\nselection\nAlt: the object's walls");
         });
     }
 
@@ -633,9 +668,12 @@ impl VBuildApp {
                 }
             });
         });
+        self.brush_group(ui, shaped && self.shape != Shape::Box);
+    }
+
+    fn brush_group(&mut self, ui: &mut Ui, sized: bool) {
         group(ui, "Brush", |ui| {
             column(ui, |ui| {
-                let sized = shaped && self.shape != Shape::Box;
                 ui.add_enabled_ui(sized, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Size");

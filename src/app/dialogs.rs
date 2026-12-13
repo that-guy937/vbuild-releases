@@ -15,6 +15,8 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Fill, Pick", "G, I"),
     ("Select or move an object", "V, M"),
     ("Select or move voxels", "S, T"),
+    ("Select by brush, box or colour", "1, 2, 3 with Select Voxels"),
+    ("Add to the voxel selection", "Shift + select"),
     ("Select all voxels, deselect", "Ctrl+A, Esc"),
     ("Mirror or repeat voxels", "X, R"),
     ("Apply the mirror or repeat preview", "Enter"),
